@@ -104,7 +104,7 @@ Without a checkpointer, each `invoke()` is a fresh interaction. Compile with a c
 ```mermaid
 flowchart LR
     U1[First message] --> T1[Thread 1 checkpoints]
-    U2[Follow-up: "multiply that by 2"] --> T1
+    U2[Follow-up: multiply that by 2] --> T1
     U3[Different conversation] --> T2[Thread 2 checkpoints]
 ```
 
