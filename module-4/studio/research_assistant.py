@@ -390,7 +390,7 @@ def initiate_all_interviews(state: ResearchGraphState):
         topic = state["topic"]
         return [Send("conduct_interview", {"analyst": analyst,
                                            "messages": [HumanMessage(
-                                               content=f"So you said you were writing an article on {topic}?"
+                                               content=f"The interview topic is {topic}. Ask the expert your first question."
                                            )
                                                        ]}) for analyst in state["analysts"]]
 
