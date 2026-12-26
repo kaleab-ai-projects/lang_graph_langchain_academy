@@ -1,0 +1,6 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "research_brief": "./graph.py:graph"
+  }
+}
