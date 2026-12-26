@@ -2,7 +2,7 @@
 
 Build a research assistant that proposes angles, waits for a reviewer, runs an interview workflow for each approved angle, then assembles a brief. It also remembers the reader's preferences and previous topics across threads. Think of a newsroom where the editor approves assignments and the next issue can reuse the reader's preferences.
 
-The sample uses fixed source notes and a deterministic assistant that emits a real LangChain tool call. That keeps the local exercise reproducible without OpenAI, Tavily, or LangSmith credentials. The fixture output demonstrates the workflow and is sample text rather than research about the submitted topic.
+The sample uses fixed source notes and a deterministic assistant that emits a real LangChain tool call. That keeps the local exercise reproducible without OpenAI, Tavily, or LangSmith credentials. Treat the fixture output as practice material. Its findings are fixed regardless of the submitted topic.
 
 - [graph.py](graph.py) defines the parent graph, interview subgraph, tools, review, and memory.
 - [demo.py](demo.py) streams the first run, approves it, displays the brief, and starts another thread.
@@ -64,6 +64,15 @@ To extend the sample with a model, bind `find_angles` to a chat model and give i
 
 For a long conversation, a model-backed version can trim the input it sends to the model or add a separate running summary field. With tool messages, keep tool-call and tool-response pairs together. This demo uses the latest request and stores the transcript for inspection. See [Module 2](../module-2/MODULE_SUMMARY.md).
 
+| Place | Example data | Lifetime |
+| --- | --- | --- |
+| Parent state | `topic`, approved `angles`, `sections`, `messages`, `brief` | Checkpointed on this thread. A new topic resets the brief and section list. |
+| Child state | One `angle` and the notes for that angle | Private to one interview instance except for its declared output. |
+| Runtime context | `{"user_id": "reader-1"}` | Supplied by the caller when starting or resuming. The graph uses it for Store lookup. |
+| Store | Reader profile, formatting instructions, approved brief records | Shared across that reader's threads for the lifetime of the Store backend. |
+
+To see message updates without printing the full objects, use `[(message.type, message.content) for message in snapshot.values["messages"]]`. The assistant's tool request has a separate `tool_calls` field, so its text content can be empty even when it issued a tool call.
+
 The demo uses an in-memory checkpointer. To practice restarting a paused thread, install `langgraph-checkpoint-sqlite` and compile the graph with `SqliteSaver.from_conn_string("brief-checkpoints.db")` inside its context manager. Reopen the same file and reuse the same thread ID to resume later. The store has its own lifetime and needs a durable backend too if cross-thread memories should survive that restart. See [LangGraph persistence](https://docs.langchain.com/oss/python/langgraph/persistence).
 
 ## 3. Pause, inspect, and change the plan · Module 3
@@ -101,6 +110,15 @@ print(version["brief"])
 
 This branches checkpointed state. The Store is shared, so the approved fork can update the remembered topic and the record for the same request.
 
+```text
+Paused values: topic = "Planning a community garden", angles = ["cost", "operations"]
+Pending node:  ("review",)
+Resume value:  {"approved": true, "angles": ["cost"]}
+Review writes: decision = "approve", angles = ["cost"]
+```
+
+For a static breakpoint exercise, compile a separate local graph with `interrupt_before=["assemble"]`. After you resume the dynamic review and the workers finish, inspect the merged `sections` at that breakpoint. Continue with `graph.invoke(None, thread, context=reader)` to exercise the two resume styles on the same workflow.
+
 ## 4. Send work out and join the results · Module 4
 
 `dispatch` creates one `Send` per approved angle. Both interview instances run in the same parent step. Within each instance, two source nodes run in parallel and merge their notes before `write_section`.
@@ -112,6 +130,25 @@ Parent merges sections  → assemble sorts by angle  → one Markdown brief
 ```
 
 The two levels have separate reducers. The child merges its own `notes`. The child output schema exposes only `sections`, so parallel children avoid concurrent writes to the parent's scalar `topic` field. The parent reducer collects the one-item lists before `assemble` runs. See [Module 4](../module-4/MODULE_SUMMARY.md).
+
+```mermaid
+flowchart LR
+    D[Dispatch approved angles] --> C[Cost interview]
+    D --> O[Operations interview]
+    C -->|One section| J[Parent merges sections]
+    O -->|One section| J
+    J --> A[Sort and assemble Markdown]
+```
+
+The cost worker receives `{"topic": "Planning a community garden", "angle": "cost"}`. Its two source nodes each return `{"notes": [one_note]}`. After their join, its public output is:
+
+```python
+{"sections": [
+    {"angle": "cost", "text": "Compare upfront costs. Set a monthly budget."}
+]}
+```
+
+Inside the worker, an explicit edge from both source names makes `write_section` wait for both. Outside the worker, the parent waits for all instances scheduled by the same `Send` fan-out before `assemble` sees the merged list. To observe nested updates, add `subgraphs=True` to a local updates stream. Events then carry a namespace alongside their update. That namespace distinguishes the child invocations even though both run the same node names.
 
 ## 5. Remember the reader across threads · Module 5
 
@@ -125,33 +162,94 @@ The demo gives Sam three kinds of records. The profile stores Sam's name. The in
 
 The sample does direct writes with known fields. To practice [Module 5](../module-5/MODULE_SUMMARY.md)'s extraction lesson, add an opt-in “Remember I prefer headings” request and use a structured profile or Trustcall patch to update the instruction record. Use a trusted identity for `user_id` on a shared deployment.
 
+The briefs collection uses a key derived from the human request's message ID. A retry of the same save can overwrite that record instead of inserting a duplicate. A new request produces a new key. The separate `last-approved` pointer lets the next thread load one specific record without scanning the collection. If you fork from an old checkpoint and approve again, the same request ID can overwrite the earlier saved entry.
+
 ## 6. Serve the same project · Module 6
 
-With the LangGraph CLI from the course environment, run `langgraph dev` from `module-7/`. Open the Studio URL it prints and select `research_brief`, or connect to the printed API URL from a separate notebook. That server provides its own checkpointer and Store. The profile seeded by the local demo is in a different process, so the API example uses the default format unless you seed the server's Store.
-
-```python
-from langgraph_sdk import get_client
-
-client = get_client(url="http://127.0.0.1:2024")
-thread_id = (await client.threads.create())["thread_id"]
-reader = {"user_id": "reader-1"}
-
-async for event in client.runs.stream(
-    thread_id,
-    "research_brief",
-    input={"messages": [{"role": "user", "content": "Planning a community garden"}]},
-    context=reader,
-    stream_mode="updates",
-):
-    print(event.event, event.data)
-
-result = await client.runs.wait(
-    thread_id,
-    "research_brief",
-    command={"resume": {"approved": True, "angles": ["operations"]}},
-    context=reader,
-)
-print(result["brief"])
-```
+With the LangGraph CLI from the course environment, run `langgraph dev` from `module-7/`. Open the Studio URL it prints and select `research_brief`. Enter a topic in the message input and supply a reader ID in the run's context. If you prefer the SDK, the [complete Module 6 client](../module-6/MODULE_SUMMARY.md#complete-example--drive-the-capstone-through-agent-server) does the same work and shows how to seed the server's own Store. The local demo's seeded profile lives in its own process.
 
 For a deployment exercise, save separate assistant configurations with different reader contexts and use a deliberate same-thread strategy such as `enqueue` when submitting a second request during a run. See the [Module 6 notes](../module-6/MODULE_SUMMARY.md) for assistant configuration, deployment options, and double-texting.
+
+## Complete local walkthrough · Inspect a run at each boundary
+
+The complete implementation is in [graph.py](graph.py) and [demo.py](demo.py). The script below uses the same graph and inspects its state at additional points. Save it alongside `graph.py` or run it in a notebook with `module-7/` as the working directory. The local checkpointer and Store keep all of the exercise data in this Python process.
+
+```python
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.store.memory import InMemoryStore
+from langgraph.types import Command
+
+from graph import build_graph
+
+
+store = InMemoryStore()
+reader = {"user_id": "sam"}
+store.put(("sam", "profile"), "reader", {"name": "Sam"})
+store.put(("sam", "instructions"), "brief", {"style": "compact"})
+
+# Use a static breakpoint as well as the workflow's dynamic review.
+graph = build_graph().compile(
+    checkpointer=InMemorySaver(),
+    store=store,
+    interrupt_before=["assemble"],
+)
+
+
+def thread_config(thread_id):
+    return {"configurable": {"thread_id": thread_id}}
+
+
+first = thread_config("garden-brief")
+topic = {"messages": [("human", "Plan a garden")]}
+
+# Follow the tool loop until the human-review interrupt arrives.
+for update in graph.stream(topic, first, context=reader, stream_mode="updates"):
+    print("Update:", next(iter(update)))
+
+snapshot = graph.get_state(first)
+print("Pending:", snapshot.next)
+print("Proposed:", snapshot.values["angles"])
+
+# Approve both angles. Workers finish before the static assemble breakpoint.
+graph.invoke(
+    Command(resume={"approved": True, "angles": ["operations", "cost"]}),
+    first,
+    context=reader,
+)
+snapshot = graph.get_state(first)
+angles = sorted(item["angle"] for item in snapshot.values["sections"])
+print(f"Before {snapshot.next[0]}: {angles}")
+
+# A static breakpoint resumes with None. The run now writes the brief and memory.
+result = graph.invoke(None, first, context=reader)
+print(result["brief"])
+print("Saved records:", len(store.search(("sam", "briefs"))))
+
+# A new thread for Sam can read the shared memory and use the same preferences.
+second = thread_config("seed-swap-brief")
+paused = graph.invoke(
+    {"messages": [("human", "Organize a seed swap")]}, second, context=reader
+)
+print(paused["messages"][-1].content)
+
+# Declining stops before research or Store writes.
+graph.invoke(Command(resume={"approved": False}), second, context=reader)
+print("Records after decline:", len(store.search(("sam", "briefs"))))
+```
+
+Selected output:
+
+```text
+Pending: ('review',)
+Proposed: ['cost', 'operations']
+Before assemble: ['cost', 'operations']
+# Plan a garden
+
+- cost: Compare upfront costs. Set a monthly budget.
+- operations: Assign an owner for follow-up. Start with a small trial.
+Saved records: 1
+Sam, reviewing Organize a seed swap. Previous approved topic: Plan a garden.
+Records after decline: 1
+```
+
+When you can predict each of those outputs, try the fork exercise above with a single approved angle. Then use the complete SDK client in [Module 6](../module-6/MODULE_SUMMARY.md) to see the same graph accessed through the server.
